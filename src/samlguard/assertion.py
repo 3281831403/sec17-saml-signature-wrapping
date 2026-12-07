@@ -155,7 +155,7 @@ def compile_sp(document):
     for item in (entity, acs, idp):
         if ENTITY.match(item) is None:
             _fail()
-    skew = _int(raw["skew"], 0, MAX_SKEW + 1)
+    skew = _int(raw["skew"], 0, MAX_SKEW)
     age = _int(raw["max_age"], MAX_AGE_LOW, MAX_AGE_HIGH)
     if not isinstance(raw["require_signed"], bool):
         _fail()
@@ -181,12 +181,17 @@ def inspect_structure(parsed, document):
     if root["tag"] != "Response":
         _fail()
     nodes = list(_walk(root))
-    assertions = [node for parent, node in nodes if node["tag"] == "Assertion"]
+    assertions = [(parent, node) for parent, node in nodes if node["tag"] == "Assertion"]
     signatures = [(parent, node) for parent, node in nodes if node["tag"] == "Signature"]
-    if len(assertions) < 1 or len(assertions) > 2:
+    if len(assertions) != 1:
         return _skip("structure", "assertions")
     if len(signatures) != 1:
         return _skip("structure", "signature")
+    assertion_parent, assertion = assertions[0]
+    # Clause 1: the assertion that is consumed must be a direct child of the
+    # Response root, just like the signature.
+    if assertion_parent != "Response":
+        return _skip("structure", "assertions")
     identifiers = []
     for _, node in nodes:
         if "ID" in node["attrs"]:
@@ -194,9 +199,10 @@ def inspect_structure(parsed, document):
             if ID.match(value) is None:
                 _fail()
             identifiers.append(value)
-    if len(identifiers) != len(identifiers):
+    if len(identifiers) != len(set(identifiers)):
+        # Clause 1: an identifier carried by any node must be unique in the
+        # whole document; a repeated id makes the document illegal.
         _fail()
-    assertion = assertions[0]
     if "ID" not in assertion["attrs"]:
         _fail()
     conditions = _exact(assertion.get("conditions"), CONDITION_KEYS)
@@ -211,6 +217,7 @@ def inspect_structure(parsed, document):
             "stage": "structure",
             "stages": list(STAGES[:2]),
             "assertion": assertion,
+            "assertion_parent": assertion_parent,
             "signature": signatures[0][1],
             "signature_parent": signatures[0][0],
             "identifiers": identifiers,
@@ -229,9 +236,15 @@ def check_reference(structured):
     value = _text(signature["SignatureValue"], 64, 64)
     if HEX64.match(digest) is None or HEX64.match(value) is None:
         _fail()
-    if reference not in ["#" + item for item in structured["identifiers"]]:
+    # Clause 2: the reference must be exactly "#" plus the identifier of the
+    # assertion that is subsequently consumed -- never the response id or any
+    # other node's id, and never a merely contained/prefixed match.
+    consumed_id = structured["assertion"]["attrs"]["ID"]
+    if reference != "#" + consumed_id:
         return _skip("reference", "reference")
-    if structured["signature_parent"] not in ("Response", "Assertion"):
+    # Clause 1/2: the signature must be a direct child of the Response root;
+    # a signature hung inside the assertion is a wrapping placement.
+    if structured["signature_parent"] != "Response":
         return _skip("reference", "placement")
     state = dict(structured)
     state.update(
@@ -253,12 +266,16 @@ def verify_digest(referenced):
         return referenced
     canonical = _canonical(referenced["assertion"])
     digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
-    if len(referenced["declared_digest"]) != len(digest):
+    # Clause 3: the recomputed digest must equal the declared value in full;
+    # equal length (or a shared prefix) is not equality.
+    if not hmac.compare_digest(referenced["declared_digest"], digest):
         return _skip("digest", "digest")
     expect = hmac.new(
         referenced["key"], referenced["reference"].encode("ascii"), hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(expect[:16], referenced["signature_value"][:16]):
+    # Clause 4: the MAC covers the complete signature value; comparing only
+    # a prefix would let a truncated/forged tail through.
+    if not hmac.compare_digest(expect, referenced["signature_value"]):
         return _skip("digest", "signature")
     state = dict(referenced)
     state.update(
@@ -281,19 +298,25 @@ def check_conditions(verified, request, now):
     if req["acs_url"] != verified["acs_url"]:
         return _skip("conditions", "recipient")
     conditions = verified["assertion"]["conditions"]
-    if verified["entity_id"] not in conditions["audience"]:
+    # Clause 5: audience and recipient must equal the registered values
+    # character for character; substring or prefix matches are not accepted.
+    if conditions["audience"] != verified["entity_id"]:
         return _skip("conditions", "audience")
-    if not conditions["recipient"].startswith(verified["acs_url"]):
+    if conditions["recipient"] != verified["acs_url"]:
         return _skip("conditions", "recipient")
     if conditions["in_response_to"] != request_id:
         return _skip("conditions", "correlation")
     stamp = _int(now, 0, 2 ** 31)
-    if stamp > conditions["not_on_or_after"] + verified["skew"]:
+    # Clause 6, lifetime windows evaluated with the registered skew:
+    # now >= not_on_or_after + skew          -> expired (boundary inclusive)
+    # now + skew < not_before                -> not yet valid
+    if stamp >= conditions["not_on_or_after"] + verified["skew"]:
         return _skip("conditions", "expired")
     if stamp + verified["skew"] < conditions["not_before"]:
         return _skip("conditions", "not_yet")
     issued = _int(verified["assertion"]["attrs"].get("IssueInstant"), 0, 2 ** 31)
-    if stamp - issued > verified["max_age"] + verified["skew"]:
+    # IssueInstant earlier than now - max_age - skew is stale.
+    if issued < stamp - verified["max_age"] - verified["skew"]:
         return _skip("conditions", "stale")
     state = dict(verified)
     state.update(
